@@ -5,7 +5,7 @@ SOUND_SPEED = 1500.0  #m/s, the speed of sound in water, used to convert time er
 
 class SA65Clock:
     def __init__(self, seed=None, y0=None, aging_per_month=None,
-                 adev_1s=3e-10, sync_sigma=1e-7, temp_coeff=5e-12, temp_ref=25.0):
+                 adev_1s=1e-10, q2=3e-27, sync_sigma=1e-7, temp_coeff=None, temp_ref=25.0, thermal_tau=600.0):
         # Fixed settings 
         self.rng = np.random.default_rng(seed)  #seed starts the random number generatopr so the same seed gives the same clock
         self.y0 = self.rng.uniform(-5e-11, 5e-11) if y0 is None else y0 #Starting frequency error (how fast the clock runs), 
@@ -16,24 +16,43 @@ class SA65Clock:
         self.aging = aging_per_month / SECONDS_PER_MONTH        #Convert aging rate to per second
         self.adev_1s = adev_1s             #Noise level set by the datasheets allan deviation of 3e-10 at 1s
         self.sync_sigma = sync_sigma        #Typical leftover error after a sync, set by the datasheet spec of 100ns
-        self.temp_coeff = temp_coeff        #Frequency change per *C
-        self.temp_ref = temp_ref            #The temperature with no temperature error
+        self.temp_coeff = self.rng.uniform(-5e-12, 5e-12) if temp_coeff is None else temp_coeff        #Frequency change per *C
+        self.temp_ref = temp_ref            #The temperature 
+        self.thermal_tau = thermal_tau      #Thermal time constant
+        self.q1 = adev_1s ** 2      # white FM (s): gives the 1/sqrt(tau) slope
+        self.q2 = q2                # random-walk FM (1/s): pulled from datasheet
 
         self.x = 0.0  # Clock time error (seconds) - how far off the clock is from true time (positive means fast)
+        self.y = 0.0  # Random Walk part of the frequency error (seconds/second) - how fast the clock is running (positive means fast)
         self.elapsed = 0.0  #Seconds simulated so far, used to calculate aging and temperature error
+        self.temp_clock = temp_ref
 
 
     def step(self, dt, temp_c=None):
         """Simulate the clock for dt seconds, returning the new time error x. The temperature can be set to a constant value, or left as None to use the reference temperature."""
+        water = self.temp_ref if temp_c is None else temp_c
+        decay = np.exp(-dt / self.thermal_tau) if self.thermal_tau > 0 else 0.0
+        self.temp_clock = water + (self.temp_clock - water) * decay
 
         #y is the total frequency error, from the starting offset, aging, and temperature. dt/2 uses the aging at the middle of the step which keeps large juumps accurate
-        temp_c = self.temp_ref if temp_c is None else temp_c
-        y = (self.y0 + self.aging * (self.elapsed + dt / 2)
-             + self.temp_coeff * (temp_c - self.temp_ref))
+        y_det = (self.y0 + self.aging * (self.elapsed + dt / 2)
+                 + self.temp_coeff * (self.temp_clock - self.temp_ref))
 
-        #y*dt is the predictable drift, and the last term is random noise. The noise scales with sqrt(dt) because random errors add up like a random walk. 
-        # This also makes the allen deviation fall as 1/sqrt(tau)
-        self.x += y * dt + self.adev_1s * np.sqrt(dt) * self.rng.standard_normal()
+        # Exact discrete noise for the two-state model (x, y):
+        # Q = [[q1 dt + q2 dt^3/3, q2 dt^2/2], [q2 dt^2/2, q2 dt]]
+        # Correct even for one giant step like step(24*3600).
+        q11 = self.q1 * dt + self.q2 * dt**3 / 3
+        q21 = self.q2 * dt**2 / 2
+        q22 = self.q2 * dt
+        n1, n2 = self.rng.standard_normal(2)
+        l11 = np.sqrt(q11)
+        l21 = q21 / l11
+        l22 = np.sqrt(max(q22 - l21**2, 0.0))
+        wx = l11 * n1
+        wy = l21 * n1 + l22 * n2
+
+        self.x += (y_det + self.y) * dt + wx
+        self.y += wy
         self.elapsed += dt
         return self.x
 
@@ -60,6 +79,23 @@ def adev(x, tau0, m):
     d = x[2 * m:] - 2 * x[m:-m] + x[:-2 * m]
     return np.sqrt(np.mean(d ** 2) / (2 * (m * tau0) ** 2))
 
+def theory_adev(q1, q2, tau):
+    """sigma_y(tau) for white FM + random-walk FM."""
+    return np.sqrt(q1 / tau + q2 * tau / 3)
+
+def fit_q(taus, adevs):
+    """Fit q1, q2 to Allan deviation points (datasheet or drift test).
+    sigma^2 = q1/tau + q2*tau/3 is linear in q1, q2, so this is weighted least squares."""
+    taus, s2 = np.asarray(taus, float), np.asarray(adevs, float) ** 2
+    A = np.column_stack([1 / taus, taus / 3]) / s2[:, None]   # relative error weighting
+    (q1, q2), *_ = np.linalg.lstsq(A, np.ones_like(taus), rcond=None)
+    return q1, q2
+
+
+def water_temp(depth_m, surface=4.0, deep=-1.0, thermocline=50.0, width=15.0):
+    """Simple tanh thermocline. For under-ice, use surface=-1.8, deep=0.5."""
+    return deep + (surface - deep) * 0.5 * (1 - np.tanh((depth_m - thermocline) / width))
+
 
 def self_check():
     """Compare the model with the data sheet."""
@@ -79,6 +115,18 @@ def self_check():
             a.step(hours * 3600), b.step(hours * 3600)
             errors.append(abs(measured_range(0.0, a.x, b.x)))
         print(f"  {hours:>5}   {np.median(errors):>10.4f}   {np.percentile(errors, 95):>19.4f}")
+
+    print("\nLong-tau Allan deviation (q2 region)")
+    clock = SA65Clock(seed=1, y0=0.0, aging_per_month=0.0, temp_coeff=0.0)
+    tau0 = 10.0
+    x = np.array([clock.step(tau0) for _ in range(200_000)])   # about 23 days
+    for tau in (10, 100, 1e3, 1e4, 1e5):
+        m = int(tau / tau0)
+        print(f"  tau={tau:>7.0f} s   sim {adev(x, tau0, m):.2e}   "
+              f"theory {theory_adev(clock.q1, clock.q2, tau):.2e}")
+
+    FIG_5_1 = [(1, 1e-10), (10, 3.2e-11), (100, 1e-11), (1e3, 3e-12), (1e4, 3e-12), (1e5, 1e-11)]
+    print(fit_q(*zip(*FIG_5_1)))   # should give roughly (1e-20, 3e-27)
 
 
 if __name__ == "__main__":
