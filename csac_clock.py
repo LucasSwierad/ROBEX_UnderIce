@@ -179,17 +179,36 @@ class SA65Clock:
     def step(self, dt, temp_c=None):
         """Advance the clock by ``dt`` seconds at water temperature ``temp_c`` (C).
 
-        ``temp_c=None`` holds the water at ``temp_ref``. Exact for any ``dt``, so one large step
-        (e.g. a day) gives the same statistics as many small ones. Returns the new time error x.
+        ``temp_c=None`` holds the water at ``temp_ref``. Exact for any ``dt`` as long as the water
+        temperature is constant during the step, so one large step (e.g. a day) gives the same
+        result as many small ones. ``dt=0`` does nothing. Returns the new time error x.
         """
-        water = self.temp_ref if temp_c is None else temp_c
-        decay = np.exp(-dt / self.thermal_tau) if self.thermal_tau > 0 else 0.0
-        self.temp_clock = water + (self.temp_clock - water) * decay
+        if dt < 0:
+            raise ValueError(f"dt must be >= 0, got {dt}")
+        if dt == 0:
+            return self.x
 
-        # Deterministic frequency error; aging taken at the middle of the step
-        dT = self.temp_clock - self.temp_ref
-        y_det = (self.y0 + self.aging * (self.elapsed + dt / 2)
-                 + self.temp_coeff * dT + self.temp_coeff2 * dT ** 2)
+        # Clock temperature relaxes toward the water: T(s) = water + a * exp(-s / tau), so the
+        # offset from temp_ref is dT(s) = d + a * exp(-s / tau). Integrate dT and dT^2 exactly
+        # over the step instead of holding the end-of-step temperature for the whole step.
+        water = self.temp_ref if temp_c is None else temp_c
+        d = water - self.temp_ref
+        a = self.temp_clock - water
+        if self.thermal_tau > 0:
+            tau = self.thermal_tau
+            i1 = -tau * np.expm1(-dt / tau)  # integral of exp(-s/tau) over [0, dt]
+            i2 = -tau / 2 * np.expm1(-2 * dt / tau)  # integral of exp(-2s/tau) over [0, dt]
+            decay = np.exp(-dt / tau)
+        else:
+            i1 = i2 = decay = 0.0  # no lag: the clock is at the water temperature at once
+        int_dT = d * dt + a * i1
+        int_dT2 = d * d * dt + 2 * d * a * i1 + a * a * i2
+        self.temp_clock = water + a * decay
+
+        # Time error from the deterministic frequency error over the step. Aging taken at the
+        # middle of the step, which is exact because aging is linear in time.
+        x_det = ((self.y0 + self.aging * (self.elapsed + dt / 2)) * dt
+                 + self.temp_coeff * int_dT + self.temp_coeff2 * int_dT2)
 
         # Exact discrete noise for the two-state model (x, y):
         # Q = [[q1 dt + q2 dt^3/3, q2 dt^2/2], [q2 dt^2/2, q2 dt]], sampled via its Cholesky factor
@@ -198,10 +217,10 @@ class SA65Clock:
         q22 = self.q2 * dt
         n1, n2 = self.rng.standard_normal(2)
         l11 = np.sqrt(q11)
-        l21 = q21 / l11
+        l21 = q21 / l11 if l11 > 0 else 0.0  # l11 = 0 only with q1 = q2 = 0 (noise turned off)
         l22 = np.sqrt(max(q22 - l21 ** 2, 0.0))
 
-        self.x += (y_det + self.y) * dt + self._warmup_integral(self.elapsed, dt) + l11 * n1
+        self.x += x_det + self.y * dt + self._warmup_integral(self.elapsed, dt) + l11 * n1
         self.y += l21 * n1 + l22 * n2
         self.elapsed += dt
         return self.x
